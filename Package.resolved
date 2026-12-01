@@ -14,8 +14,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/piper-tts-apps/piper1-gpl-spm.git",
       "state" : {
-        "revision" : "acd9fa26f318824db20f69fc595166f28eaca163",
-        "version" : "0.1.25"
+        "revision" : "e1c147c92b59ce38eeb799d4163cd320fa9c02c8",
+        "version" : "0.1.26"
       }
     }
   ],
