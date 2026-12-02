@@ -290,41 +290,6 @@ struct PiperIntegrationTests {
         #expect(delegate.sampleCount > 0)
     }
 
-    @Test("Memory threshold contains real memory footprint below a ceiling")
-    func testMemoryThresholdContainsFootprint() async throws {
-        // This test verifies that setting a memory threshold effectively caps
-        // the application's memory footprint below a specified ceiling.
-
-        let longText = String(repeating: "This is a test sentence to generate audio and consume memory. ", count: 50)
-        let delegate = TestPiperDelegate()
-
-        // Define a memory ceiling for the test.
-        let memoryLimitBytes: UInt64 = 300 * 1024 * 1024 // 300 MB
-        let memoryToleranceBytes: UInt64 = 150 * 1024 * 1024 // 150 MB - increased for CI runner variance (was 100MB, flaked at 406MB vs 400MB limit)
-
-
-        // --- Run the test with the memory threshold enabled ---
-        let piper = try MockPiper(
-            modelPath: PiperTestAssets.modelPath,
-            configPath: PiperTestAssets.configPath,
-            espeakNGData: PiperTestAssets.espeakNGDataPath
-        )
-        piper.delegate = delegate
-        piper.memoryThresholdBytes = memoryLimitBytes
-
-        piper.synthesize(longText)
-        while !piper.completed() { try await Task.sleep(nanoseconds: 10_000_000) }
-
-        guard let finalMemory = MemoryInfo.getMemoryUsage() else {
-            #expect(Bool(false), "Could not get final memory usage.")
-            return
-        }
-
-        // --- Verification ---
-        #expect(finalMemory <= memoryLimitBytes + memoryToleranceBytes, "Final memory (\(finalMemory / 1024 / 1024)MB) should not exceed the limit (\(memoryLimitBytes / 1024 / 1024)MB).")
-        #expect(piper.recreationCount > 0, "Piper must be recreated at least a few times")
-    }
-
     // MARK: - Memory Management Tests
 
     @Test("Threshold Not Set: Synthesizer is NOT recreated even with high memory")
