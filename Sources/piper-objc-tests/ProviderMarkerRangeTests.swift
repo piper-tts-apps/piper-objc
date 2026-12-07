@@ -247,4 +247,247 @@ struct ProviderMarkerRangeTests {
         }
     }
 
+
+    // MARK: - Round 2: seeded fuzz / property + long passages (Dec 6, 2026)
+
+    /// Deterministic splitmix64 PRNG: fixed seeds only, so every run generates the same cases.
+    private struct SeededRNG {
+        private var state: UInt64
+        init(seed: UInt64) { state = seed }
+        mutating func next() -> UInt64 {
+            state &+= 0x9E3779B97F4A7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            return z ^ (z >> 31)
+        }
+        mutating func nextInt(_ upper: Int) -> Int { Int(next() % UInt64(upper)) }
+    }
+
+    /// Word pool whose aligned tokenization is known from round 1: apostrophes (all spellings),
+    /// numeric refs, emoji, combining accents, hyphen/number words. No &amp;/&quot;/&lt;/&gt;
+    /// words here - their aligned tokenization is unproven, so they get their own
+    /// unaligned-only fuzz test below.
+    private static let fuzzPoolAligned: [String] = [
+        "the", "phone", "design", "price", "again", "here", "now", "fast", "bright", "screen",
+        "go", "repeat", "words", "clear", "great", "light", "day", "all", "new", "top",
+        "respects,", "fast,", "again,", "here,",
+        "Motorola&apos;s", "it&apos;s", "don&apos;t", "John&apos;s", "can&apos;t", "won&apos;t",
+        "it&#39;s", "John&#39;s", "it&#x27;s",
+        "l&apos;amour", "d&apos;Artagnan", "&apos;tis", "dogs&apos;", "&apos;quoted&apos;",
+        "&#128512;", "&#x1F600;", "&#x1F642;", "🙂", "👩🏽‍💻",
+        "Cafe\u{301}", "noe\u{308}l", "well-known", "27-inch", "X-ray", "2026",
+    ]
+
+    private static let fuzzPoolEntities: [String] = [
+        "A&amp;B", "R&amp;D", "&quot;hi&quot;", "&lt;tag&gt;", "&amp;",
+    ]
+
+    /// Expected words for the aligned path, as literal substrings of the xml: the aligned
+    /// tokenizer drops surrounding punctuation, so strip a leading/trailing escaped
+    /// apostrophe ("&apos;", "&#39;", "&#x27;") and trailing "." / "," from the SOURCE
+    /// spelling (e.g. "&apos;tis" -> "tis", "dogs&apos;" -> "dogs", "again." -> "again").
+    /// A mid-word apostrophe stays: the marker covers the whole source word
+    /// (e.g. "Motorola&apos;s", "it&apos;s"). Mirrors what round 1 proved.
+    /// The first version of this helper decoded the escapes instead, so a sentence-final
+    /// word like "can&apos;t." became "can't" - never a literal substring of the xml.
+    /// The markers were pointing at the right source words; the expectation was wrong.
+    private static func alignedExpected(_ sourceWords: [String]) -> [String] {
+        sourceWords.map { word in
+            var result = word
+            var changed = true
+            while changed {
+                changed = false
+                for escape in ["&apos;", "&#39;", "&#x27;"] {
+                    if result.hasPrefix(escape) {
+                        result.removeFirst(escape.count)
+                        changed = true
+                    }
+                    if result.hasSuffix(escape) {
+                        result.removeLast(escape.count)
+                        changed = true
+                    }
+                }
+                if result.hasSuffix(".") || result.hasSuffix(",") {
+                    result.removeLast()
+                    changed = true
+                }
+            }
+            return result
+        }
+    }
+
+    /// One deterministic fuzz case: 1-3 sentences of 4-9 pool words, wrapped in a randomly
+    /// chosen tag wrapper. Returns the xml, the source-spelling words in order (sentence-final
+    /// words carry their "."), and the <speak>...</speak> span the markers must lie inside.
+    private static func fuzzCase(seed: UInt64, index: Int, pool: [String])
+        -> (xml: String, sourceWords: [String], speakRange: NSRange) {
+        var rng = SeededRNG(seed: seed &+ UInt64(index) &* 0x9E3779B97F4A7C15)
+        let sentenceCount = 1 + rng.nextInt(3)
+        var sentences: [String] = []
+        var words: [String] = []
+        for _ in 0..<sentenceCount {
+            let count = 4 + rng.nextInt(6)
+            var sentenceWords: [String] = []
+            for _ in 0..<count {
+                sentenceWords.append(pool[rng.nextInt(pool.count)])
+            }
+            sentenceWords[count - 1] += "."
+            words += sentenceWords
+            sentences.append(sentenceWords.joined(separator: " "))
+        }
+        let body = sentences.joined(separator: " ")
+        let wrappers: [(String, String)] = [
+            ("<speak>", "</speak>"),
+            ("<speak><prosody rate='100%'>", "</prosody></speak>"),
+            ("<speak><p><s>", "</s></p></speak>"),
+            ("<speak><voice>", "</voice></speak>"),
+        ]
+        let wrapper = wrappers[rng.nextInt(wrappers.count)]
+        let xml = wrapper.0 + body + wrapper.1
+        let speakRange = NSRange(location: wrapper.0.utf16.count,
+                                 length: (xml as NSString).length - wrapper.0.utf16.count - wrapper.1.utf16.count)
+        return (xml, words, speakRange)
+    }
+
+    /// Property checks for one fuzz case: exact ranges (checkRanges), plus the invariants -
+    /// count, no NSNotFound, non-empty, inside the speak span, strictly increasing and
+    /// non-overlapping, and each marker's substring equals the expected source spelling.
+    /// Failures are recorded with the case label and the case is skipped, so one bad case
+    /// never aborts the whole fuzz run.
+    private static func checkInvariants(_ markers: [PiperSpeechMarker], _ expected: [String],
+                                        in xml: String, speakRange: NSRange, label: String) {
+        let raw = xml as NSString
+        var end = speakRange.location
+        for (marker, word) in zip(markers, expected) {
+            #expect(marker.range.location != NSNotFound, "\(label): marker has NSNotFound range")
+            #expect(marker.range.length > 0, "\(label): empty marker range")
+            #expect(marker.range.location >= speakRange.location, "\(label): marker before speak span")
+            #expect(NSMaxRange(marker.range) <= NSMaxRange(speakRange), "\(label): marker past speak span")
+            #expect(marker.range.location >= end, "\(label): markers out of order or overlapping")
+            if marker.range.location != NSNotFound, marker.range.length > 0,
+               marker.range.location >= 0, NSMaxRange(marker.range) <= raw.length {
+                #expect(raw.substring(with: marker.range) == word,
+                        "\(label): marker substring '\(raw.substring(with: marker.range))' != '\(word)'")
+            }
+            end = NSMaxRange(marker.range)
+        }
+    }
+
+    private func checkFuzzCase(_ xml: String, _ sourceWords: [String], speakRange: NSRange,
+                               aligned: Bool, label: String) {
+        let expected = aligned ? Self.alignedExpected(sourceWords) : sourceWords
+        let markers: [PiperSpeechMarker]
+        do {
+            markers = try wordMarkers(xml, aligned: aligned)
+        } catch {
+            #expect(Bool(false), "\(label): wordMarkers threw \(error)")
+            return
+        }
+        guard markers.count == expected.count else {
+            #expect(markers.count == expected.count,
+                    "\(label): expected \(expected.count) markers, got \(markers.count) for \(xml)")
+            return
+        }
+        do {
+            try Self.checkRanges(markers, expected, in: xml, after: speakRange.location)
+        } catch {
+            #expect(Bool(false), "\(label): checkRanges threw \(error)")
+        }
+        Self.checkInvariants(markers, expected, in: xml, speakRange: speakRange, label: label)
+        // Every node of valid generated input must be indexed: no NSNotFound source range.
+        var nodes: [SSMLNode] = []
+        SSMLParser().parse(ssml: xml) { nodes.append($0) }
+        #expect(!nodes.isEmpty, "\(label): no nodes parsed")
+        for node in nodes {
+            #expect(node.ssmlRange.location != NSNotFound, "\(label): node unindexed: \(node.text)")
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func fuzzSeededMarkerRanges(aligned: Bool) {
+        for seed in [UInt64(1), 42, 20261206] {
+            for index in 0..<20 {
+                let c = Self.fuzzCase(seed: seed, index: index, pool: Self.fuzzPoolAligned)
+                checkFuzzCase(c.xml, c.sourceWords, speakRange: c.speakRange, aligned: aligned,
+                              label: "seed=\(seed) index=\(index) aligned=\(aligned)")
+            }
+        }
+    }
+
+    @Test func fuzzSeededMarkerRangesUnalignedEntities() {
+        let pool = Self.fuzzPoolAligned + Self.fuzzPoolEntities
+        for seed in [UInt64(7), 99] {
+            for index in 0..<15 {
+                let c = Self.fuzzCase(seed: seed, index: index, pool: pool)
+                checkFuzzCase(c.xml, c.sourceWords, speakRange: c.speakRange, aligned: false,
+                              label: "entities seed=\(seed) index=\(index)")
+            }
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func longMotorolaParagraph(aligned: Bool) throws {
+        // The full reported paragraph as four sentences: escaped apostrophes in sentences
+        // 1, 2 and 3, and the repeated word "again" across sentence 4.
+        let sentences = [
+            "In some respects, it feels like Motorola's design process was simply to take every fancy component it could get its hands on and shove it in the Signature 27.",
+            "It's clear the phone's camera is fast, and it's bright in low light.",
+            "The phone's battery lasts all day, and the phone's screen stays bright.",
+            "Again and again, the design impresses, and again the price surprises.",
+        ]
+        let escaped = sentences.map { $0.replacingOccurrences(of: "'", with: "&apos;") }
+        let xml = "<speak>" + escaped.joined(separator: " ") + "</speak>"
+        var sourceWords: [String] = []
+        for sentence in escaped { sourceWords += sentence.split(separator: " ").map(String.init) }
+        #expect(sourceWords.count == 65)
+        let expected = aligned ? Self.alignedExpected(sourceWords) : sourceWords
+        let markers = try wordMarkers(xml, aligned: aligned)
+        try Self.checkRanges(markers, expected, in: xml, after: 7)
+        Self.checkInvariants(markers, expected, in: xml,
+                             speakRange: NSRange(location: 7, length: (xml as NSString).length - 15),
+                             label: "longMotorola aligned=\(aligned)")
+    }
+
+    @Test(arguments: [true, false])
+    func longMixedPassage(aligned: Bool) throws {
+        // 160 words: a 20-word vocabulary rotated 8 times, in 14 sentences of 12 words
+        // (last sentence 4), with two sentences in <prosody> and two in <p>.
+        let base: [String] = ["the", "phone", "Motorola&apos;s", "design", "price", "again", "go", "repeat",
+                              "fast", "bright", "screen", "it&apos;s", "clear", "well-known", "2026",
+                              "&#x1F600;", "Cafe\u{301}", "don&apos;t", "here", "now"]
+        var words: [String] = []
+        for round in 0..<8 {
+            for i in 0..<base.count {
+                words.append(base[(round * 7 + i) % base.count])
+            }
+        }
+        var sentences: [String] = []
+        var index = 0
+        while index < words.count {
+            let end = min(index + 12, words.count)
+            var chunk = Array(words[index..<end])
+            chunk[chunk.count - 1] += "."
+            sentences.append(chunk.joined(separator: " "))
+            index = end
+        }
+        var parts: [String] = []
+        for (i, sentence) in sentences.enumerated() {
+            switch i {
+            case 2, 3: parts.append("<prosody rate='90%'>" + sentence + "</prosody>")
+            case 6, 7: parts.append("<p>" + sentence + "</p>")
+            default: parts.append(sentence)
+            }
+        }
+        let xml = "<speak>" + parts.joined(separator: " ") + "</speak>"
+        var sourceWords: [String] = []
+        for sentence in sentences { sourceWords += sentence.split(separator: " ").map(String.init) }
+        #expect(sourceWords.count == 160)
+        let expected = aligned ? Self.alignedExpected(sourceWords) : sourceWords
+        let markers = try wordMarkers(xml, aligned: aligned)
+        try Self.checkRanges(markers, expected, in: xml, after: 7)
+        Self.checkInvariants(markers, expected, in: xml,
+                             speakRange: NSRange(location: 7, length: (xml as NSString).length - 15),
+                             label: "longMixed aligned=\(aligned)")
+    }
 }
