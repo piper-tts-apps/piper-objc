@@ -328,4 +328,174 @@ struct SSMLParserTests {
         #expect(nodes[3].kind == .pause)
         #expect(nodes[3].pauseMs == 300)
     }
+
+    // MARK: - SSML-lite interaction coverage (Dec 6, 2026, PR #21 follow-up)
+
+    @Test("break strength maps every value to milliseconds")
+    func testBreakStrengthAllValues() {
+        let parser = SSMLParser()
+        let expected: [(String, Int)] = [
+            ("none", 0), ("x-weak", 100), ("weak", 200), ("medium", 400),
+            ("strong", 700), ("x-strong", 1000),
+        ]
+        for (strength, ms) in expected {
+            var nodes: [SSMLNode] = []
+            parser.parse(ssml: "<speak>A <break strength=\"\(strength)\"/> B</speak>") { nodes.append($0) }
+            let pause = nodes.first { $0.kind == .pause }
+            #expect(pause?.pauseMs == ms, "strength \(strength) should be \(ms) ms")
+        }
+        // Unknown strength falls back to the medium default.
+        var unknown: [SSMLNode] = []
+        parser.parse(ssml: "<speak>A <break strength=\"mega\"/> B</speak>") { unknown.append($0) }
+        #expect(unknown.first { $0.kind == .pause }?.pauseMs == 400)
+    }
+
+    @Test("break time accepts ms, seconds, bare numbers, and falls back on bad input")
+    func testBreakTimeFormats() {
+        let parser = SSMLParser()
+        let expected: [(String, Int)] = [
+            ("500ms", 500), ("1.5s", 1500), ("2s", 2000), ("250", 250), ("0ms", 0),
+        ]
+        for (time, ms) in expected {
+            var nodes: [SSMLNode] = []
+            parser.parse(ssml: "<speak>A <break time=\"\(time)\"/> B</speak>") { nodes.append($0) }
+            #expect(nodes.first { $0.kind == .pause }?.pauseMs == ms, "time \(time) should be \(ms) ms")
+        }
+        var bad: [SSMLNode] = []
+        parser.parse(ssml: "<speak>A <break time=\"abc\"/> B</speak>") { bad.append($0) }
+        #expect(bad.first { $0.kind == .pause }?.pauseMs == 400)
+    }
+
+    @Test("prosody volume accepts every named value, percent, and float")
+    func testProsodyVolumeAllValues() {
+        let parser = SSMLParser()
+        let expected: [(String, Float)] = [
+            ("silent", 0.0), ("x-soft", 0.4), ("soft", 0.6), ("medium", 1.0),
+            ("loud", 1.4), ("x-loud", 1.8), ("125%", 1.25), ("0.8", 0.8),
+        ]
+        for (volume, gain) in expected {
+            var nodes: [SSMLNode] = []
+            parser.parse(ssml: "<prosody volume=\"\(volume)\">Word</prosody>") { nodes.append($0) }
+            #expect(nodes.count == 1)
+            #expect(abs(nodes[0].volume - gain) < 0.01, "volume \(volume) should be \(gain)")
+            #expect(nodes[0].lengthScale == 0.5, "volume alone must not change the legacy rate")
+        }
+        var bad: [SSMLNode] = []
+        parser.parse(ssml: "<prosody volume=\"loud-ish\">Word</prosody>") { bad.append($0) }
+        #expect(abs(bad[0].volume - 1.0) < 0.01)
+    }
+
+    @Test("every named prosody rate uses the multiplier path")
+    func testNamedRatesAllKeywords() {
+        let parser = SSMLParser()
+        let expected: [(String, Float)] = [
+            ("x-slow", 0.5), ("slow", 0.75), ("medium", 1.0), ("fast", 1.5), ("x-fast", 2.0),
+        ]
+        for (name, rate) in expected {
+            var nodes: [SSMLNode] = []
+            parser.parse(ssml: "<prosody rate=\"\(name)\">Word</prosody>") { nodes.append($0) }
+            #expect(nodes.count == 1)
+            #expect(nodes[0].usesMultiplierPath, "named rate \(name) must use the multiplier path")
+            #expect(abs(nodes[0].lengthScale - rate) < 0.01, "named rate \(name) should keep \(rate)")
+        }
+    }
+
+    @Test("legacy VoiceOver percent rates stay off the multiplier path")
+    func testLegacyVoiceOverRates() {
+        let parser = SSMLParser()
+        // 75% is the Ivan Icin case: legacy AV, 0.75 means faster, not slower.
+        // 50% is VoiceOver normal, 100% is the AV fastest end.
+        let expected: [(String, Float)] = [
+            ("75%", 0.75), ("50%", 0.5), ("100%", 1.0), ("25%", 0.25),
+        ]
+        for (rate, value) in expected {
+            var nodes: [SSMLNode] = []
+            parser.parse(ssml: "<prosody rate=\"\(rate)\">Word</prosody>") { nodes.append($0) }
+            #expect(nodes.count == 1)
+            #expect(!nodes[0].usesMultiplierPath, "percent rate \(rate) must stay on the legacy path")
+            #expect(abs(nodes[0].lengthScale - value) < 0.01, "percent rate \(rate) should be \(value)")
+        }
+    }
+
+    @Test("emphasis accepts every level and nested levels multiply")
+    func testEmphasisAllLevels() {
+        let parser = SSMLParser()
+        let expected: [(String, Float)] = [
+            ("none", 1.0), ("moderate", 0.95), ("strong", 0.85), ("reduced", 1.10),
+        ]
+        for (level, factor) in expected {
+            var nodes: [SSMLNode] = []
+            parser.parse(ssml: "<emphasis level=\"\(level)\">Word</emphasis>") { nodes.append($0) }
+            #expect(nodes.count == 1)
+            #expect(abs(nodes[0].emphasisFactor - factor) < 0.01, "emphasis \(level) should be \(factor)")
+        }
+        var unknown: [SSMLNode] = []
+        parser.parse(ssml: "<emphasis level=\"huge\">Word</emphasis>") { unknown.append($0) }
+        #expect(abs(unknown[0].emphasisFactor - 0.95) < 0.01, "unknown emphasis level falls back to moderate")
+        // Nested emphasis multiplies: strong (0.85) inside moderate (0.95).
+        var nested: [SSMLNode] = []
+        parser.parse(ssml: "<emphasis level=\"strong\">A <emphasis level=\"moderate\">B</emphasis> C</emphasis>") { nested.append($0) }
+        #expect(nested.count == 3)
+        #expect(abs(nested[0].emphasisFactor - 0.85) < 0.01)
+        #expect(abs(nested[1].emphasisFactor - 0.85 * 0.95) < 0.01)
+        #expect(abs(nested[2].emphasisFactor - 0.85) < 0.01)
+    }
+
+    @Test("say-as passes through characters, digits, fractions, and units too")
+    func testSayAsAdditionalInterpretAs() {
+        let parser = SSMLParser()
+        // date/time/telephone/ordinal/cardinal are already covered by
+        // testSayAsPassthrough; these are the remaining passthrough types.
+        let cases: [(String, String)] = [
+            ("characters", "ABC"), ("digits", "12345"), ("fraction", "1/2"), ("unit", "5 kg"),
+        ]
+        for (interpretAs, text) in cases {
+            var nodes: [SSMLNode] = []
+            parser.parse(ssml: "<say-as interpret-as=\"\(interpretAs)\">\(text)</say-as>") { nodes.append($0) }
+            #expect(nodes.count == 1)
+            #expect(nodes[0].text == text, "say-as \(interpretAs) must pass \(text) through unchanged")
+        }
+    }
+
+    @Test("sub alias range points at the original word, not the alias")
+    func testSubAliasRangePointsAtOriginal() throws {
+        let parser = SSMLParser()
+        let ssml = "<speak><sub alias=\"Doctor\">Dr.</sub> speaks</speak>"
+        var nodes: [SSMLNode] = []
+        parser.parse(ssml: ssml) { nodes.append($0) }
+        let sub = try #require(nodes.first)
+        #expect(sub.text == "Doctor")
+        #expect(sub.ssmlRange.location != NSNotFound)
+        let start = ssml.index(ssml.startIndex, offsetBy: sub.ssmlRange.location)
+        let end = ssml.index(start, offsetBy: sub.ssmlRange.length)
+        #expect(String(ssml[start..<end]) == "Dr.")
+    }
+
+    @Test("spell range points at the original letters")
+    func testSpellRangePointsAtOriginal() {
+        let parser = SSMLParser()
+        let ssml = "<speak><spell>ABC</spell></speak>"
+        var nodes: [SSMLNode] = []
+        parser.parse(ssml: ssml) { nodes.append($0) }
+        #expect(nodes.count == 1)
+        #expect(nodes[0].text == "A B C")
+        let start = ssml.index(ssml.startIndex, offsetBy: nodes[0].ssmlRange.location)
+        let end = ssml.index(start, offsetBy: nodes[0].ssmlRange.length)
+        #expect(String(ssml[start..<end]) == "ABC")
+    }
+
+    @Test("phoneme fallback range points at the fallback text")
+    func testPhonemeFallbackRangePointsAtOriginal() {
+        let parser = SSMLParser()
+        let ssml = "<speak><phoneme alphabet=\"ipa\" ph=\"təˈmeɪtoʊ\">tomato</phoneme></speak>"
+        var nodes: [SSMLNode] = []
+        parser.parse(ssml: ssml) { nodes.append($0) }
+        #expect(nodes.count == 1)
+        #expect(nodes[0].kind == .phoneme)
+        #expect(nodes[0].text == "tomato")
+        #expect(nodes[0].phonemes == "təˈmeɪtoʊ")
+        let start = ssml.index(ssml.startIndex, offsetBy: nodes[0].ssmlRange.location)
+        let end = ssml.index(start, offsetBy: nodes[0].ssmlRange.length)
+        #expect(String(ssml[start..<end]) == "tomato")
+    }
 }
