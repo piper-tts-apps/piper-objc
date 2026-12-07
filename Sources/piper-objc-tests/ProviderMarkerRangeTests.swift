@@ -125,4 +125,126 @@ struct ProviderMarkerRangeTests {
         #expect(chunk.wordRange(for: NSRange(location: NSNotFound, length: 1)) == nil)
     }
 
+    // MARK: - Additional coverage (Dec 6, 2026, PR #24 follow-up)
+
+    @Test(arguments: [true, false])
+    func multipleEscapedApostrophesAndRepeatedWord(aligned: Bool) throws {
+        let xml = "<speak>Motorola&apos;s design and Motorola&apos;s price again</speak>"
+        let words = ["Motorola&apos;s", "design", "and", "Motorola&apos;s", "price", "again"]
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned), words, in: xml, after: 7)
+    }
+
+    @Test(arguments: [true, false])
+    func apostropheAtWordEdges(aligned: Bool) throws {
+        let xml = "<speak>&apos;tis the dogs&apos; day and &apos;quoted&apos; words</speak>"
+        // Aligned path trims surrounding punctuation, so the core is the
+        // word without its leading/trailing apostrophe.
+        let words = aligned
+            ? ["tis", "the", "dogs", "day", "and", "quoted", "words"]
+            : ["&apos;tis", "the", "dogs&apos;", "day", "and", "&apos;quoted&apos;", "words"]
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned), words, in: xml, after: 7)
+    }
+
+    @Test(arguments: [true, false])
+    func frenchApostropheWords(aligned: Bool) throws {
+        let xml = "<speak>l&apos;amour and d&apos;Artagnan met here</speak>"
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned),
+                             ["l&apos;amour", "and", "d&apos;Artagnan", "met", "here"], in: xml, after: 7)
+    }
+
+    @Test func otherEntitiesMidWordAndBoundaries() throws {
+        let xml = "<speak>A&amp;B and rock &amp; roll say &quot;hi&quot; there and &lt;tag&gt; here</speak>"
+        try Self.checkRanges(wordMarkers(xml, aligned: false),
+                             ["A&amp;B", "and", "rock", "&amp;", "roll", "say", "&quot;hi&quot;", "there", "and", "&lt;tag&gt;", "here"],
+                             in: xml, after: 7)
+    }
+
+    @Test(arguments: [true, false])
+    func numericSurrogatePairReferences(aligned: Bool) throws {
+        let xml = "<speak>&#128512; decimal and &#x1F600; hex then Motorola&apos;s again</speak>"
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned),
+                             ["&#128512;", "decimal", "and", "&#x1F600;", "hex", "then", "Motorola&apos;s", "again"],
+                             in: xml, after: 7)
+    }
+
+    @Test(arguments: [true, false])
+    func loneCarriageReturnSeparators(aligned: Bool) throws {
+        let xml = "<speak>first\rsecond\rMotorola&apos;s\rlast</speak>"
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned),
+                             ["first", "second", "Motorola&apos;s", "last"], in: xml, after: 7)
+    }
+
+    @Test(arguments: [true, false])
+    func nestedParagraphAndSentence(aligned: Bool) throws {
+        let xml = "<speak><p><s>Motorola&apos;s design</s></p><p>second Motorola&apos;s price</p></speak>"
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned),
+                             ["Motorola&apos;s", "design", "second", "Motorola&apos;s", "price"], in: xml, after: 7)
+    }
+
+    @Test(arguments: [true, false])
+    func nestedProsody(aligned: Bool) throws {
+        let xml = "<speak><prosody rate='100%'><prosody rate='50%'>Motorola&apos;s design</prosody></prosody></speak>"
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned),
+                             ["Motorola&apos;s", "design"], in: xml, after: 7)
+    }
+
+    @Test(arguments: [true, false])
+    func sayAsAroundEscapedWord(aligned: Bool) throws {
+        let xml = "<speak>say <say-as interpret-as='characters'>Motorola&apos;s</say-as> now</speak>"
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned),
+                             ["say", "Motorola&apos;s", "now"], in: xml, after: 7)
+    }
+
+    @Test(arguments: [true, false])
+    func literalEmojiFollowedByEscapedWord(aligned: Bool) throws {
+        let xml = "<speak>🙂 Motorola&apos;s design</speak>"
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned),
+                             ["🙂", "Motorola&apos;s", "design"], in: xml, after: 7)
+    }
+
+    @Test func hyphenNumberWordWithEscapedApostrophe() throws {
+        let xml = "<speak>The 6.8-inch Motorola&apos;s display is here</speak>"
+        let markers = try wordMarkers(xml, aligned: false)
+        var words = ["The", "6.8-inch", "Motorola&apos;s", "display", "is", "here"]
+        // Same split handling as workingControl: the decimal may tokenize as 6. / 8-inch.
+        if markers.count == words.count + 1, let i = words.firstIndex(of: "6.8-inch") {
+            words.replaceSubrange(i...i, with: ["6.", "8-inch"])
+        }
+        try Self.checkRanges(markers, words, in: xml, after: 7)
+    }
+
+    @Test func unknownEntityViaDTDHasNoSourceRange() throws {
+        // DTD-defined entity: XMLParser resolves it, but XMLTextSourceMap
+        // cannot decode the name, so its init returns nil and the node gets
+        // ssmlRange NSNotFound. locateChunk must then return nil, not a
+        // wrong range. The following node must still map correctly.
+        let xml = "<!DOCTYPE speak [<!ENTITY vendor 'tool'>]><speak><p>first &vendor; word</p><p>after</p></speak>"
+        var nodes: [SSMLNode] = []
+        SSMLParser().parse(ssml: xml) { nodes.append($0) }
+        let first = try #require(nodes.first)
+        #expect(first.text == "first  word")  // DTD entity dropped by XMLParser, not expanded to "tool"
+        #expect(first.ssmlRange.location == NSNotFound)
+        var cursor = 0
+        #expect(first.locateChunk("first  word", from: &cursor) == nil)
+        let last = try #require(nodes.last)
+        #expect(last.text == "after")
+        #expect(last.ssmlRange == (xml as NSString).range(of: "after"))
+    }
+
+    @Test func malformedEntityFallsBackToPlainText() throws {
+        // Bare &unknown; / &#xZZ; are not XML-valid, so XMLParser fails and
+        // SSMLParser falls back to treating the whole string as one
+        // plain-text node (range 0..<length). That is the pre-existing
+        // fallback in SSMLParser.parse, not the source-map nil path above.
+        // Assert no crash and that the fallback range is exactly the whole string.
+        for xml in ["<speak>before &unknown; after</speak>", "<speak>before &#xZZ; after</speak>"] {
+            var nodes: [SSMLNode] = []
+            SSMLParser().parse(ssml: xml) { nodes.append($0) }
+            #expect(nodes.count == 1)
+            let node = try #require(nodes.first)
+            #expect(node.text == xml)
+            #expect(node.ssmlRange == NSRange(location: 0, length: (xml as NSString).length))
+        }
+    }
+
 }
