@@ -105,7 +105,8 @@ struct ProviderMarkerRangeTests {
         let xml = "<!DOCTYPE speak [<!ENTITY vendor 'tool'>]><speak><p>first &vendor;</p><p>after</p></speak>"
         var nodes: [SSMLNode] = []
         SSMLParser().parse(ssml: xml) { nodes.append($0) }
-        let last = try #require(nodes.last)
+        // </p> emits a pause node, so nodes.last is the pause, not the text node.
+        let last = try #require(nodes.last(where: { $0.kind == .text }))
         #expect(last.text == "after")
         #expect(last.ssmlRange == (xml as NSString).range(of: "after"))
         if let first = nodes.first, first.text.hasPrefix("first") {
@@ -226,7 +227,8 @@ struct ProviderMarkerRangeTests {
         #expect(first.ssmlRange.location == NSNotFound)
         var cursor = 0
         #expect(first.locateChunk("first  word", from: &cursor) == nil)
-        let last = try #require(nodes.last)
+        // </p> emits a pause node, so nodes.last is the pause, not the text node.
+        let last = try #require(nodes.last(where: { $0.kind == .text }))
         #expect(last.text == "after")
         #expect(last.ssmlRange == (xml as NSString).range(of: "after"))
     }
