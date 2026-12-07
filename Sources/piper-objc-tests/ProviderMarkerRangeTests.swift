@@ -105,7 +105,8 @@ struct ProviderMarkerRangeTests {
         let xml = "<!DOCTYPE speak [<!ENTITY vendor 'tool'>]><speak><p>first &vendor;</p><p>after</p></speak>"
         var nodes: [SSMLNode] = []
         SSMLParser().parse(ssml: xml) { nodes.append($0) }
-        let last = try #require(nodes.last)
+        // </p> emits a pause node, so nodes.last is the pause, not the text node.
+        let last = try #require(nodes.last(where: { $0.kind == .text }))
         #expect(last.text == "after")
         #expect(last.ssmlRange == (xml as NSString).range(of: "after"))
         if let first = nodes.first, first.text.hasPrefix("first") {
@@ -226,7 +227,8 @@ struct ProviderMarkerRangeTests {
         #expect(first.ssmlRange.location == NSNotFound)
         var cursor = 0
         #expect(first.locateChunk("first  word", from: &cursor) == nil)
-        let last = try #require(nodes.last)
+        // </p> emits a pause node, so nodes.last is the pause, not the text node.
+        let last = try #require(nodes.last(where: { $0.kind == .text }))
         #expect(last.text == "after")
         #expect(last.ssmlRange == (xml as NSString).range(of: "after"))
     }
@@ -489,5 +491,88 @@ struct ProviderMarkerRangeTests {
         Self.checkInvariants(markers, expected, in: xml,
                              speakRange: NSRange(location: 7, length: (xml as NSString).length - 15),
                              label: "longMixed aligned=\(aligned)")
+    }
+
+    // MARK: - SSML-lite interaction coverage (Dec 6, 2026, PR #21 follow-up)
+    // Already covered elsewhere, not duplicated here: say-as + escaped word
+    // (sayAsAroundEscapedWord), nested prosody + escaped word (nestedProsody),
+    // break 500ms / strong, and the long passages in round 2.
+
+    @Test(arguments: [true, false])
+    func escapedApostropheInsideNamedProsodyRate(aligned: Bool) throws {
+        // Named slow takes the multiplier path, 75% takes the legacy AV path;
+        // in both cases the marker must point at the source spelling.
+        for prefix in ["<speak><prosody rate='slow'>", "<speak><prosody rate='75%'>"] {
+            let xml = prefix + "Motorola&apos;s design is bold</prosody></speak>"
+            try Self.checkRanges(wordMarkers(xml, aligned: aligned),
+                                 ["Motorola&apos;s", "design", "is", "bold"],
+                                 in: xml, after: prefix.utf16.count)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func escapedApostropheAfterBreak(aligned: Bool) throws {
+        let single = "<speak>One <break time='500ms'/> Motorola&apos;s design</speak>"
+        try Self.checkRanges(wordMarkers(single, aligned: aligned),
+                             ["One", "Motorola&apos;s", "design"], in: single, after: 7)
+        // Multiple breaks in a row, including a bare <break/> (medium default).
+        let multiple = "<speak>One <break/> <break time='250ms'/> Motorola&apos;s design again</speak>"
+        try Self.checkRanges(wordMarkers(multiple, aligned: aligned),
+                             ["One", "Motorola&apos;s", "design", "again"], in: multiple, after: 7)
+    }
+
+    @Test func subAliasEmitsNoMarkers() throws {
+        // <sub> alias text never appears in the request, so locateChunk must
+        // return nil for it (no markers, rather than wrong ones). The next
+        // real text node must still map correctly.
+        let xml = "<speak><sub alias='Doctor'>Dr.</sub> speaks now</speak>"
+        var nodes: [SSMLNode] = []
+        SSMLParser().parse(ssml: xml) { nodes.append($0) }
+        let sub = try #require(nodes.first)
+        #expect(sub.text == "Doctor")
+        var cursor = 0
+        #expect(sub.locateChunk("Doctor", from: &cursor) == nil)
+        // The sub range itself still points at the original word.
+        let raw = xml as NSString
+        #expect(sub.ssmlRange == raw.range(of: "Dr."))
+        let text = try #require(nodes.last(where: { $0.kind == .text && $0.text != "Doctor" }))
+        var cursor2 = 0
+        let chunk = try #require(text.locateChunk("speaks now", from: &cursor2))
+        #expect(chunk.sourceRange == raw.range(of: "speaks now"))
+    }
+
+    @Test(arguments: [true, false])
+    func spellMarkersMapToSourceLetters(aligned: Bool) throws {
+        let xml = "<speak><spell>ABC</spell> now</speak>"
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned),
+                             ["A", "B", "C", "now"], in: xml, after: 7)
+    }
+
+    @Test(arguments: [true, false])
+    func escapedApostropheInsidePhonemeFallback(aligned: Bool) throws {
+        let prefix = "<speak><phoneme alphabet='ipa' ph='təˈmeɪtoʊ'>"
+        let xml = prefix + "Motorola&apos;s</phoneme> design</speak>"
+        try Self.checkRanges(wordMarkers(xml, aligned: aligned),
+                             ["Motorola&apos;s", "design"], in: xml, after: prefix.utf16.count)
+    }
+
+    @Test func combinedLongPassageSSMLLiteAndEscapes() throws {
+        // SSML-lite tags AND escaped apostrophes / repeated words in one
+        // passage. No <sub>: its alias has no words in the request, so it
+        // is covered separately by subAliasEmitsNoMarkers.
+        let xml = "<speak><prosody rate='slow'>Motorola&apos;s design is bold.</prosody>"
+            + "<break time='250ms'/>"
+            + "<say-as interpret-as='date'>2026-11-02</say-as> <spell>ABC</spell>"
+            + "<p>It&apos;s John&apos;s design again.</p>"
+            + "<emphasis level='strong'>Really bold design.</emphasis>"
+            + "<phoneme alphabet='ipa' ph='təˈmeɪtoʊ'>tomato</phoneme></speak>"
+        let expected = ["Motorola&apos;s", "design", "is", "bold.", "2026-11-02",
+                        "A", "B", "C", "It&apos;s", "John&apos;s", "design", "again.",
+                        "Really", "bold", "design.", "tomato"]
+        let markers = try wordMarkers(xml, aligned: false)
+        try Self.checkRanges(markers, expected, in: xml, after: 7)
+        Self.checkInvariants(markers, expected, in: xml,
+                             speakRange: NSRange(location: 7, length: (xml as NSString).length - 15),
+                             label: "combined SSML-lite + escapes")
     }
 }

@@ -483,6 +483,175 @@ struct PiperIntegrationTests {
         #expect(piper.completed())
         #expect(delegate.sampleCount > 0, "English voice should synthesize even when dataDir is set")
     }
+
+    @Test("Break advances marker byte offsets by exactly the pause")
+    func testBreakAdvancesMarkerByteOffsets() async throws {
+        let piper = try Piper(
+            modelPath: PiperTestAssets.modelPath,
+            configPath: PiperTestAssets.configPath,
+            espeakNGData: PiperTestAssets.espeakNGDataPath
+        )
+        // Without a break, for the baseline.
+        let noBreakDelegate = TestPiperDelegate()
+        piper.delegate = noBreakDelegate
+        piper.synthesizeSSML("<speak>One. Two.</speak>", speakerId: 0)
+        var attempts = 0
+        while !piper.completed() && attempts < 50 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            attempts += 1
+        }
+        try #require(piper.completed())
+        let noBreakWords = noBreakDelegate.allMarkers.flatMap { $0 }
+            .filter { $0.type == .word }.sorted { $0.byteOffset < $1.byteOffset }
+        try #require(noBreakWords.count == 2)
+        let noBreakTwo = noBreakWords[1]
+        let noBreakSamples = noBreakDelegate.sampleCount
+        // With a 500 ms break between the sentences.
+        let breakDelegate = TestPiperDelegate()
+        piper.delegate = breakDelegate
+        piper.synthesizeSSML("<speak>One. <break time='500ms'/> Two.</speak>", speakerId: 0)
+        attempts = 0
+        while !piper.completed() && attempts < 50 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            attempts += 1
+        }
+        try #require(piper.completed())
+        let breakWords = breakDelegate.allMarkers.flatMap { $0 }
+            .filter { $0.type == .word }.sorted { $0.byteOffset < $1.byteOffset }
+        try #require(breakWords.count == 2)
+        let breakTwo = breakWords[1]
+        let breakSamples = breakDelegate.sampleCount
+        // 500 ms of silence: 8000 samples at 16 kHz, 11025 at 22050 Hz, each
+        // 4 bytes, so the byte-offset shift is 32000-44100 bytes. Use wide
+        // bounds so the test does not depend on the exact voice sample rate.
+        #expect(breakTwo.byteOffset > noBreakTwo.byteOffset)
+        #expect(breakTwo.byteOffset - noBreakTwo.byteOffset >= 30000)
+        #expect(breakTwo.byteOffset - noBreakTwo.byteOffset < 100000)
+        #expect(breakSamples - noBreakSamples >= 7500)
+        #expect(breakSamples - noBreakSamples < 20000)
+    }
+
+    @Test("Leading break is skipped: no silence, first word at byte offset 0")
+    func testLeadingBreakSkipped() async throws {
+        let piper = try Piper(
+            modelPath: PiperTestAssets.modelPath,
+            configPath: PiperTestAssets.configPath,
+            espeakNGData: PiperTestAssets.espeakNGDataPath
+        )
+        // Leading break first, on a fresh Piper: lastSpeechSampleRate is
+        // still nil, so deliverPause must skip it. (A reused Piper would
+        // already know the sample rate, so order matters here.)
+        let leadDelegate = TestPiperDelegate()
+        piper.delegate = leadDelegate
+        piper.synthesizeSSML("<speak><break time='500ms'/> Hello world.</speak>", speakerId: 0)
+        var attempts = 0
+        while !piper.completed() && attempts < 50 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            attempts += 1
+        }
+        try #require(piper.completed())
+        let leadWords = leadDelegate.allMarkers.flatMap { $0 }.filter { $0.type == .word }
+        try #require(leadWords.count == 2)
+        #expect(leadWords.sorted { $0.byteOffset < $1.byteOffset }.first?.byteOffset == 0)
+        let leadSamples = leadDelegate.sampleCount
+        let noLeadDelegate = TestPiperDelegate()
+        piper.delegate = noLeadDelegate
+        piper.synthesizeSSML("<speak>Hello world.</speak>", speakerId: 0)
+        attempts = 0
+        while !piper.completed() && attempts < 50 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            attempts += 1
+        }
+        try #require(piper.completed())
+        // A 500 ms leading pause would add 8000+ samples; the counts must
+        // be close, not 500 ms apart.
+        #expect(abs(leadSamples - noLeadDelegate.sampleCount) < 2000)
+    }
+
+    @Test("Prosody volume scales samples on a copy, silent gives zero samples")
+    func testVolumeGainScalesSamples() async throws {
+        let piper = try Piper(
+            modelPath: PiperTestAssets.modelPath,
+            configPath: PiperTestAssets.configPath,
+            espeakNGData: PiperTestAssets.espeakNGDataPath
+        )
+        let normalDelegate = SampleCapturingDelegate()
+        piper.delegate = normalDelegate
+        piper.synthesizeSSML("<speak>Hello world.</speak>", speakerId: 0)
+        var attempts = 0
+        while !piper.completed() && attempts < 50 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            attempts += 1
+        }
+        try #require(piper.completed())
+        let normalMax = normalDelegate.maxAbs
+        let normalCount = normalDelegate.sampleCount
+        #expect(normalMax > 0.05, "normal synthesis must produce audible samples")
+        #expect(normalCount > 0)
+        // Loud (1.4x gain) must be louder, clamped at 1.0, and must not
+        // change the sample count: gain is post-synthesis, not a rate.
+        let loudDelegate = SampleCapturingDelegate()
+        piper.delegate = loudDelegate
+        let loudXML = "<speak><prosody volume='loud'>Hello world.</prosody></speak>"
+        piper.synthesizeSSML(loudXML, speakerId: 0)
+        attempts = 0
+        while !piper.completed() && attempts < 50 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            attempts += 1
+        }
+        try #require(piper.completed())
+        #expect(loudDelegate.maxAbs > normalMax * 1.2, "loud gain should scale samples up")
+        #expect(loudDelegate.maxAbs <= 1.0, "gain is clamped to [-1, 1]")
+        #expect(abs(loudDelegate.sampleCount - normalCount) < normalCount / 5)
+        // Markers must still point at the original words under volume gain.
+        let loudWords = loudDelegate.allMarkers.flatMap { $0 }.filter { $0.type == .word }
+        #expect(loudWords.count == 2)
+        let raw = loudXML as NSString
+        #expect(loudWords.sorted { $0.byteOffset < $1.byteOffset }.first?.range.location == raw.range(of: "Hello").location)
+        // Silent (0.0 gain) must still deliver samples, all zero.
+        let silentDelegate = SampleCapturingDelegate()
+        piper.delegate = silentDelegate
+        piper.synthesizeSSML("<speak><prosody volume='silent'>Hello world.</prosody></speak>", speakerId: 0)
+        attempts = 0
+        while !piper.completed() && attempts < 50 {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            attempts += 1
+        }
+        try #require(piper.completed())
+        #expect(silentDelegate.sampleCount > 0, "silent volume still delivers (zero) samples")
+        #expect(silentDelegate.maxAbs == 0, "silent volume must give zero-amplitude samples")
+    }
+
+    @Test("Named slow is slower than normal, legacy 75% is faster than normal")
+    func testNamedSlowVsLegacy75Rate() async throws {
+        let piper = try Piper(
+            modelPath: PiperTestAssets.modelPath,
+            configPath: PiperTestAssets.configPath,
+            espeakNGData: PiperTestAssets.espeakNGDataPath
+        )
+        let text = "Check the speed of this voice."
+        func sampleCount(for xml: String) async throws -> Int {
+            let delegate = TestPiperDelegate()
+            piper.delegate = delegate
+            piper.synthesizeSSML(xml, speakerId: 0)
+            var attempts = 0
+            while !piper.completed() && attempts < 50 {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                attempts += 1
+            }
+            try #require(piper.completed())
+            return delegate.sampleCount
+        }
+        let normal = try await sampleCount(for: "<speak>\(text)</speak>")
+        // Named slow: multiplier 0.75, length_scale 1/0.75 = 1.333, slower.
+        let slow = try await sampleCount(for: "<speak><prosody rate='slow'>\(text)</prosody></speak>")
+        // Legacy 75%: AV curve, speedRatio 2.1, length_scale 0.476, faster.
+        // This is the Ivan Icin case: 75% must NOT be treated as slow.
+        let legacy75 = try await sampleCount(for: "<speak><prosody rate='75%'>\(text)</prosody></speak>")
+        #expect(Double(slow) > Double(normal) * 1.15, "named slow should produce more samples than normal")
+        #expect(Double(legacy75) < Double(normal) * 0.8, "legacy 75% should produce fewer samples than normal")
+        #expect(Double(slow) > Double(legacy75) * 1.5, "named slow must be much slower than legacy 75%")
+    }
 }
 
 /// A simple delegate for testing synthesis output.
@@ -520,6 +689,43 @@ private final class TestPiperDelegate: NSObject, PiperDelegate, @unchecked Senda
         if count > 0 {
             _receivedSamples = true
             _sampleCount += count
+        }
+    }
+}
+
+
+/// A delegate that captures the actual audio samples (for volume-gain
+/// tests), in addition to counting them like TestPiperDelegate.
+private final class SampleCapturingDelegate: NSObject, PiperDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _samples: [Float] = []
+    private let markerLock = NSLock()
+    private var _markers: [[PiperSpeechMarker]] = []
+
+    var samples: [Float] {
+        lock.lock(); defer { lock.unlock() }; return _samples
+    }
+
+    var sampleCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _samples.count
+    }
+
+    var maxAbs: Float {
+        samples.map { abs($0) }.max() ?? 0
+    }
+
+    var allMarkers: [[PiperSpeechMarker]] {
+        markerLock.lock(); defer { markerLock.unlock() }; return _markers
+    }
+
+    func piperDidGenerateMarkers(_ markers: [PiperSpeechMarker]) {
+        markerLock.lock(); _markers.append(markers); markerLock.unlock()
+    }
+
+    func piperDidReceiveSamples(_ samples: UnsafePointer<Float>, withSize count: Int) {
+        lock.lock(); defer { lock.unlock() }
+        if count > 0 {
+            _samples.append(contentsOf: UnsafeBufferPointer(start: samples, count: count))
         }
     }
 }
